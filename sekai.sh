@@ -258,7 +258,7 @@ check_openssl_version() {
 
 install_dependencies() {
   local command_name missing=0
-  for command_name in curl openssl jq timeout ss sha256sum sysctl tar flock; do
+  for command_name in curl openssl jq timeout ss sha256sum sysctl tar flock qrencode; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
       missing=1
       break
@@ -2503,6 +2503,8 @@ show_context_links() {
     echo
     green "主链接二维码："
     qrencode -t ANSIUTF8 "$(head -n 1 "$links")"
+  else
+    warn "未安装 qrencode，无法显示二维码（运行 apt-get update && apt-get install -y qrencode 即可启用）。"
   fi
   if [[ "$SERVICE_CONTEXT" == naive ]]; then
     if [[ -f "$NAIVE_CLIENT_CONFIG" ]]; then
@@ -3789,10 +3791,14 @@ render_user_links() {
     green "链接 ${index}:"
     yellow "$updated"
   done <"$links_file"
-  if [[ -n "$first_link" ]] && command -v qrencode >/dev/null 2>&1; then
-    echo
-    green "主链接二维码（${name}）："
-    qrencode -t ANSIUTF8 "$first_link"
+  if [[ -n "$first_link" ]]; then
+    if command -v qrencode >/dev/null 2>&1; then
+      echo
+      green "主链接二维码（${name}）："
+      qrencode -t ANSIUTF8 "$first_link"
+    else
+      warn "未安装 qrencode，无法显示二维码（运行 apt-get update && apt-get install -y qrencode 即可启用）。"
+    fi
   fi
   blue "=================================================================="
 }
