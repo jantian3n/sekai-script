@@ -3555,12 +3555,13 @@ xray_api_statsquery_reset() {
 }
 
 xray_api_add_user() {
-  local name="$1" uuid="$2" tag use_flow="false" payload
+  local name="$1" uuid="$2" tag use_flow="false" work payload
   tag="$(xray_inbound_tag)" || return 1
   [[ -n "$tag" ]] || return 1
   xray_profile_uses_vision_flow && use_flow="true"
-  payload="$(mktemp /tmp/sekai.adu.XXXXXX)"
-  cleanup_paths+=("$payload")
+  work="$(mktemp -d /tmp/sekai.adu.XXXXXX)"
+  cleanup_paths+=("$work")
+  payload="${work}/user.json"
   jq -n --arg tag "$tag" --arg id "$uuid" --arg email "$name" --argjson useFlow "$use_flow" '{
     inbounds: [{
       tag: $tag,
@@ -3587,14 +3588,15 @@ xray_api_remove_user() {
 }
 
 sync_xray_config_clients_from_users() {
-  local use_flow="false" clients_file stats_file stage test_log
-  [[ -f "$XRAY_CONFIG" && -f "$XRAY_USERS_FILE" ]] || return 1
+  local users_source="${1:-$XRAY_USERS_FILE}" use_flow="false" work clients_file stats_file stage test_log
+  [[ -f "$XRAY_CONFIG" && -f "$users_source" ]] || return 1
   xray_profile_uses_vision_flow && use_flow="true"
-  clients_file="$(mktemp /tmp/sekai.clients.XXXXXX)"
-  stats_file="$(mktemp /tmp/sekai.statsapi.XXXXXX)"
-  stage="$(mktemp "${SEKAI_STAGING}/xray-config.XXXXXX")"
-  test_log="$(mktemp /tmp/sekai.xray-test.XXXXXX)"
-  cleanup_paths+=("$clients_file" "$stats_file" "$stage" "$test_log")
+  work="$(mktemp -d "${SEKAI_STAGING}/sync.XXXXXX")"
+  cleanup_paths+=("$work")
+  clients_file="${work}/clients.json"
+  stats_file="${work}/statsapi.json"
+  stage="${work}/config.json"
+  test_log="${work}/xray-test.log"
   jq --argjson useFlow "$use_flow" '
     [.users[] | select(.enabled == true and ((.quotaExceeded // false) | not)) |
       if $useFlow then
@@ -3603,7 +3605,7 @@ sync_xray_config_clients_from_users() {
         {id: .uuid, email: .name, level: 0}
       end
     ]
-  ' "$XRAY_USERS_FILE" >"$clients_file" || return 1
+  ' "$users_source" >"$clients_file" || return 1
   xray_stats_api_policy_json >"$stats_file" || return 1
   jq --slurpfile clients "$clients_file" --slurpfile statsApi "$stats_file" '
     . + $statsApi[0] | .inbounds[0].settings.clients = $clients[0]
@@ -3953,15 +3955,15 @@ xray_user_add() {
         updatedAt: $now
       }]
     ' "$XRAY_USERS_FILE" >"$stage" || die "写入用户账本失败。"
+    sync_xray_config_clients_from_users "$stage" || die "同步 Xray 配置失败。"
     atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
-    sync_xray_config_clients_from_users || die "同步 Xray 配置失败。"
     if xray_service_is_active; then
       if ! xray_api_add_user "$name" "$uuid"; then
         restart_xray || die "Xray 重启失败。"
       fi
     fi
   }
-  with_users_lock _do_user_add
+  with_users_lock _do_user_add || return 1
   info "已添加用户：${name}（月配额：$( (( quota_bytes == 0 )) && printf '不限' || format_bytes "$quota_bytes" )）"
   render_user_links "$name" "$uuid"
 }
@@ -3989,13 +3991,13 @@ xray_user_del() {
     stage="$(mktemp "${SEKAI_STAGING}/users-del.XXXXXX")"
     cleanup_paths+=("$stage")
     jq --arg name "$name" '.users |= map(select(.name != $name))' "$XRAY_USERS_FILE" >"$stage" || die "更新用户账本失败。"
+    sync_xray_config_clients_from_users "$stage" || die "同步 Xray 配置失败。"
     atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
-    sync_xray_config_clients_from_users || die "同步 Xray 配置失败。"
     if xray_service_is_active; then
       xray_api_remove_user "$name" || restart_xray || true
     fi
   }
-  with_users_lock _do_user_del
+  with_users_lock _do_user_del || return 1
   info "已删除用户：${name}（已立即生效，不影响其他用户）。"
 }
 
@@ -4034,19 +4036,19 @@ xray_user_set_quota() {
       )
     ' "$XRAY_USERS_FILE" >"$stage" || die "更新配额失败。"
     now_active="$(jq -r --arg name "$name" '.users[] | select(.name == $name) | (.enabled == true and ((.quotaExceeded // false) | not))' "$stage")"
-    atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
     if [[ "$was_active" != "$now_active" ]]; then
-      sync_xray_config_clients_from_users || die "同步 Xray 配置失败。"
-      if xray_service_is_active; then
-        if [[ "$now_active" == "true" ]]; then
-          xray_api_add_user "$name" "$uuid" || restart_xray || true
-        else
-          xray_api_remove_user "$name" || restart_xray || true
-        fi
+      sync_xray_config_clients_from_users "$stage" || die "同步 Xray 配置失败。"
+    fi
+    atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
+    if [[ "$was_active" != "$now_active" ]] && xray_service_is_active; then
+      if [[ "$now_active" == "true" ]]; then
+        xray_api_add_user "$name" "$uuid" || restart_xray || true
+      else
+        xray_api_remove_user "$name" || restart_xray || true
       fi
     fi
   }
-  with_users_lock _do_user_quota
+  with_users_lock _do_user_quota || return 1
   info "用户 ${name} 月配额已更新为：$( (( quota_bytes == 0 )) && printf '不限' || format_bytes "$quota_bytes" )"
 }
 
@@ -4076,8 +4078,8 @@ xray_user_toggle() {
     jq --arg name "$name" --argjson enabled "$enable_bool" --arg now "$now" '
       .users |= map(if .name == $name then . + {enabled: $enabled, updatedAt: $now} else . end)
     ' "$XRAY_USERS_FILE" >"$stage" || die "更新用户状态失败。"
+    sync_xray_config_clients_from_users "$stage" || die "同步 Xray 配置失败。"
     atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
-    sync_xray_config_clients_from_users || die "同步 Xray 配置失败。"
     if xray_service_is_active; then
       if [[ "$enable_bool" == "true" && "$exceeded" != "true" ]]; then
         xray_api_add_user "$name" "$uuid" || restart_xray || true
@@ -4086,7 +4088,7 @@ xray_user_toggle() {
       fi
     fi
   }
-  with_users_lock _do_user_toggle
+  with_users_lock _do_user_toggle || return 1
   if [[ "$enable_bool" == "true" ]]; then
     if [[ "$(jq -r --arg name "$name" '.users[] | select(.name == $name) | (.quotaExceeded // false)' "$XRAY_USERS_FILE")" == "true" ]]; then
       warn "用户 ${name} 已设为启用，但本月流量仍超额（超额暂停中）；请调高配额或清零本月流量后方可立即恢复连接。"
@@ -4133,19 +4135,19 @@ xray_user_reset() {
         else . end
       )
     ' "$XRAY_USERS_FILE" >"$stage" || die "清零流量失败。"
-    atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
     if (( ${#restored[@]} > 0 )); then
-      sync_xray_config_clients_from_users || die "同步 Xray 配置失败。"
-      if xray_service_is_active; then
-        for entry in "${restored[@]}"; do
-          IFS=$'\t' read -r uname uuuid <<<"$entry"
-          xray_api_add_user "$uname" "$uuuid" || need_restart=1
-        done
-        (( need_restart == 1 )) && { restart_xray || true; }
-      fi
+      sync_xray_config_clients_from_users "$stage" || die "同步 Xray 配置失败。"
+    fi
+    atomic_install_file "$stage" "$XRAY_USERS_FILE" 600 || die "保存用户账本失败。"
+    if (( ${#restored[@]} > 0 )) && xray_service_is_active; then
+      for entry in "${restored[@]}"; do
+        IFS=$'\t' read -r uname uuuid <<<"$entry"
+        xray_api_add_user "$uname" "$uuuid" || need_restart=1
+      done
+      (( need_restart == 1 )) && { restart_xray || true; }
     fi
   }
-  with_users_lock _do_user_reset
+  with_users_lock _do_user_reset || return 1
   info "已清零 ${target} 的本月流量并恢复超额暂停状态。"
 }
 
@@ -4209,6 +4211,18 @@ do_user_command() {
   esac
 }
 
+MENU_ACTION_RC=0
+run_menu_action() {
+  set +e
+  (
+    set -Eeuo pipefail
+    "$@"
+  )
+  MENU_ACTION_RC=$?
+  set -e
+  return 0
+}
+
 menu_xray_users() {
   local pause
   while true; do
@@ -4228,14 +4242,14 @@ menu_xray_users() {
     dim "  ──────────────────────────────────────────────────────────────────"
     select_number "请选择" 0 8 0
     case "$PROMPT_RESULT" in
-      1) ( xray_user_add ) || true ;;
-      2) ( xray_user_link ) || true ;;
-      3) ( xray_user_set_quota ) || true ;;
-      4) ( xray_user_reset ) || true ;;
-      5) ( xray_user_toggle disable ) || true ;;
-      6) ( xray_user_toggle enable ) || true ;;
-      7) ( xray_user_del ) || true ;;
-      8) ( do_quota_day ) || true ;;
+      1) run_menu_action xray_user_add ;;
+      2) run_menu_action xray_user_link ;;
+      3) run_menu_action xray_user_set_quota ;;
+      4) run_menu_action xray_user_reset ;;
+      5) run_menu_action xray_user_toggle disable ;;
+      6) run_menu_action xray_user_toggle enable ;;
+      7) run_menu_action xray_user_del ;;
+      8) run_menu_action do_quota_day ;;
       0) return 0 ;;
     esac
     echo
@@ -4291,13 +4305,13 @@ menu_maintenance() {
     dim "  ────────────────────────────────────────────────────────"
     select_number "请选择" 0 7 0
     case "$PROMPT_RESULT" in
-      1) ( manage_port ) || true ;;
-      2) ( do_restore ) || true ;;
-      3) ( check_or_upgrade_xray ) || true ;;
-      4) ( rebuild_or_upgrade_naive_caddy ) || true ;;
-      5) ( show_versions ) || true ;;
-      6) ( do_remove_profile ) || true ;;
-      7) if ( do_uninstall ); then exit 0; fi ;;
+      1) run_menu_action manage_port ;;
+      2) run_menu_action do_restore ;;
+      3) run_menu_action check_or_upgrade_xray ;;
+      4) run_menu_action rebuild_or_upgrade_naive_caddy ;;
+      5) run_menu_action show_versions ;;
+      6) run_menu_action do_remove_profile ;;
+      7) run_menu_action do_uninstall; (( MENU_ACTION_RC == 0 )) && exit 0 ;;
       0) return 0 ;;
     esac
     echo
@@ -4379,14 +4393,14 @@ menu() {
     dim "  ────────────────────────────────────────────────────────"
     select_number "请选择" 0 9
     case "$PROMPT_RESULT" in
-      1) ( do_install ) || true ;;
-      2) if ! ( menu_xray_users ); then echo; read -r -p "按回车返回主菜单……" choice_pause || exit 0; fi ;;
-      3) ( show_links ) || true ;;
-      4) ( do_modify_profile ) || true ;;
-      5) ( show_status ) || true ;;
-      6) ( do_restart ) || true ;;
-      7) ( show_log ) || true ;;
-      8) ( doctor ) || true ;;
+      1) run_menu_action do_install ;;
+      2) run_menu_action menu_xray_users; if (( MENU_ACTION_RC != 0 )); then echo; read -r -p "按回车返回主菜单……" choice_pause || exit 0; fi ;;
+      3) run_menu_action show_links ;;
+      4) run_menu_action do_modify_profile ;;
+      5) run_menu_action show_status ;;
+      6) run_menu_action do_restart ;;
+      7) run_menu_action show_log ;;
+      8) run_menu_action doctor ;;
       9) menu_maintenance ;;
       0) exit 0 ;;
     esac

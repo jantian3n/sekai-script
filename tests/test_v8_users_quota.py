@@ -72,11 +72,14 @@ save_links
 save_state "$PROFILE_REALITY_RAW" 8443 "$owner_uuid"
 ensure_xray_users_file "$owner_uuid"
 
-# Mock running Xray + gRPC API calls
+# Mock running Xray + gRPC API calls (assert .json suffix on all Xray config/payload files)
 SEKAI_TEST_XRAY_ACTIVE=1
 new_uuid() { printf '%s\n' "$friend_uuid"; }
 xray() {
   printf 'xray %s\n' "$*" >>"$EVENTS"
+  if [[ "$1" == "run" && "$2" == "-test" && "$3" == "-config" ]]; then
+    [[ "$4" == *.json ]] || { echo "missing .json suffix: $4" >&2; return 1; }
+  fi
   return 0
 }
 xray_api_add_user() { printf 'api-add %s %s\n' "$1" "$2" >>"$EVENTS"; return 0; }
@@ -233,6 +236,22 @@ open_firewall() { :; }
 modify_profile_port "$PROFILE_CF" >/dev/null
 grep -q ':8443?' "$SEKAI_LINKS"
 ! grep -q 'alpn=h3' "$SEKAI_LINKS"
+''')
+
+
+    def test_failed_xray_test_does_not_commit_user_or_print_success(self):
+        self.shell(r'''
+owner_uuid="11111111-1111-4111-8111-111111111111"
+set_service_context xray
+render_reality_raw_config "$XRAY_CONFIG" "$owner_uuid" 8443 "www.example.com:443" "www.example.com" "privkey" "0123456789abcdef"
+save_state "$PROFILE_REALITY_RAW" 8443 "$owner_uuid"
+ensure_xray_users_file "$owner_uuid"
+new_uuid() { printf '44444444-4444-4444-8444-444444444444\n'; }
+xray() { return 1; }
+run_menu_action xray_user_add baduser 10 >"$2/out.txt" 2>&1
+(( MENU_ACTION_RC != 0 ))
+! grep -q '已添加用户' "$2/out.txt"
+jq -e '.users | length == 1 and .[0].name == "owner"' "$XRAY_USERS_FILE" >/dev/null
 ''')
 
 
