@@ -1,0 +1,240 @@
+"""Tests for v8 Xray multi-user, bidirectional monthly traffic quota, and bug fixes."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "sekai.sh"
+
+PRELUDE = r'''
+set -Eeuo pipefail
+source "$1" help >/dev/null
+SEKAI_DIR="$2/runtime"
+SEKAI_BACKUPS="$SEKAI_DIR/backups"
+SEKAI_STAGING="$SEKAI_DIR/staging"
+SEKAI_STATE="$SEKAI_DIR/xray-state.json"
+SEKAI_LINKS="$SEKAI_DIR/xray-links.txt"
+XRAY_USERS_FILE="$SEKAI_DIR/xray-users.json"
+XRAY_USERS_LOCK="$SEKAI_DIR/.xray-users.lock"
+XRAY_CONFIG_DIR="$2/xray"
+XRAY_CONFIG="$XRAY_CONFIG_DIR/config.json"
+XRAY_CERT_DIR="$XRAY_CONFIG_DIR/cert"
+XRAY_CERT="$XRAY_CERT_DIR/cert.pem"
+XRAY_KEY="$XRAY_CERT_DIR/key.pem"
+NAIVE_CONFIG_DIR="$2/naive"
+NAIVE_CONFIG="$NAIVE_CONFIG_DIR/Caddyfile"
+NAIVE_CERT_DIR="$NAIVE_CONFIG_DIR/cert"
+NAIVE_CERT="$NAIVE_CERT_DIR/cert.pem"
+NAIVE_KEY="$NAIVE_CERT_DIR/key.pem"
+NAIVE_SITE_ROOT="$2/naive/site"
+NAIVE_UNIT="$2/naive/unit"
+NAIVE_DATA_DIR="$2/naive/data"
+NAIVE_CLIENT_CONFIG="$SEKAI_DIR/naive-client.json"
+EVENTS="$2/events"
+: >"$EVENTS"
+systemctl() { printf 'systemctl %s\n' "$*" >>"$EVENTS"; [[ "$1" != is-active ]]; }
+journalctl() { printf 'journalctl %s\n' "$*" >>"$EVENTS"; }
+fix_runtime_permissions() { :; }
+fix_naive_runtime_permissions() { :; }
+ensure_directories
+'''
+
+
+class V8UsersQuotaTests(unittest.TestCase):
+    def shell(self, code, success=True):
+        with tempfile.TemporaryDirectory(prefix="sekai.self-test.", dir="/tmp") as folder:
+            result = subprocess.run(
+                ["bash", "-c", PRELUDE + code, "_", str(SCRIPT), folder],
+                text=True,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                env={**os.environ, "SEKAI_TEST_MODE": "1"},
+            )
+        if success:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def test_add_user_quota_kick_and_cycle_auto_restore_without_xray_restart(self):
+        result = self.shell(r'''
+owner_uuid="11111111-1111-4111-8111-111111111111"
+friend_uuid="22222222-2222-4222-8222-222222222222"
+set_service_context xray
+render_reality_raw_config "$XRAY_CONFIG" "$owner_uuid" 8443 "www.example.com:443" "www.example.com" "privkey" "0123456789abcdef"
+PRIMARY_LINK="$(build_reality_raw_link "$owner_uuid" 203.0.113.10 8443 www.example.com pubkey 0123456789abcdef)"
+SECONDARY_LINK=""
+save_links
+save_state "$PROFILE_REALITY_RAW" 8443 "$owner_uuid"
+ensure_xray_users_file "$owner_uuid"
+
+# Mock running Xray + gRPC API calls
+SEKAI_TEST_XRAY_ACTIVE=1
+new_uuid() { printf '%s\n' "$friend_uuid"; }
+xray() {
+  printf 'xray %s\n' "$*" >>"$EVENTS"
+  return 0
+}
+xray_api_add_user() { printf 'api-add %s %s\n' "$1" "$2" >>"$EVENTS"; return 0; }
+xray_api_remove_user() { printf 'api-rm %s\n' "$1" >>"$EVENTS"; return 0; }
+
+# 1. Add friend with 1 GB monthly quota
+xray_user_add alice 1 >"$2/add.out"
+grep -q "vless://${friend_uuid}@203.0.113.10:8443" "$2/add.out"
+grep -q -- "-alice" "$2/add.out"
+grep -q "api-add alice ${friend_uuid}" "$EVENTS"
+! grep -q "systemctl restart xray" "$EVENTS"
+jq -e '.inbounds[0].settings.clients | length == 2' "$XRAY_CONFIG" >/dev/null
+jq -e '.inbounds[0].settings.clients[] | select(.email == "alice") | .flow == "xtls-rprx-vision"' "$XRAY_CONFIG" >/dev/null
+
+# Force cycleKey to 2026-11 for deterministic sync tests
+jq '.cycleKey = "2026-11" | .resetDay = 1' "$XRAY_USERS_FILE" >"$2/u.tmp" && mv "$2/u.tmp" "$XRAY_USERS_FILE"
+
+# 2. First sync: 400 MB up + 300 MB down = 700 MB (< 1 GB) -> still active
+SEKAI_TEST_STATS_JSON='{"stat":[
+  {"name":"user>>>alice>>>traffic>>>uplink","value":419430400},
+  {"name":"user>>>alice>>>traffic>>>downlink","value":314572800},
+  {"name":"user>>>owner>>>traffic>>>downlink","value":5368709120}
+]}'
+sync_xray_user_quota 2026-11-10
+jq -e '.users[] | select(.name == "alice") | .usedBytes == 734003200 and .quotaExceeded == false' "$XRAY_USERS_FILE" >/dev/null
+jq -e '.users[] | select(.name == "owner") | .usedBytes == 5368709120 and .quotaExceeded == false' "$XRAY_USERS_FILE" >/dev/null
+! grep -q "api-rm alice" "$EVENTS"
+
+# 3. Second sync: +200 MB up + 200 MB down -> 1100 MB (>= 1 GB) -> kicked immediately without restart
+SEKAI_TEST_STATS_JSON='{"stat":[
+  {"name":"user>>>alice>>>traffic>>>uplink","value":209715200},
+  {"name":"user>>>alice>>>traffic>>>downlink","value":209715200}
+]}'
+sync_xray_user_quota 2026-11-20
+jq -e '.users[] | select(.name == "alice") | .quotaExceeded == true' "$XRAY_USERS_FILE" >/dev/null
+jq -e '.inbounds[0].settings.clients | length == 1 and .[0].email == "owner"' "$XRAY_CONFIG" >/dev/null
+grep -q "api-rm alice" "$EVENTS"
+! grep -q "systemctl restart xray" "$EVENTS"
+
+# 4. Next billing cycle (2026-12-01): resets usage and auto-restores alice without restart
+SEKAI_TEST_STATS_JSON='{}'
+sync_xray_user_quota 2026-12-01
+jq -e '.cycleKey == "2026-12"' "$XRAY_USERS_FILE" >/dev/null
+jq -e '.users[] | select(.name == "alice") | .usedBytes == 0 and .quotaExceeded == false' "$XRAY_USERS_FILE" >/dev/null
+jq -e '.inbounds[0].settings.clients | length == 2' "$XRAY_CONFIG" >/dev/null
+[[ "$(grep -c "api-add alice ${friend_uuid}" "$EVENTS")" == "2" ]]
+! grep -q "systemctl restart xray" "$EVENTS"
+''')
+        self.assertEqual(result.returncode, 0)
+
+    def test_custom_quota_day_and_quota_adjust_and_toggle_and_del(self):
+        self.shell(r'''
+owner_uuid="11111111-1111-4111-8111-111111111111"
+bob_uuid="33333333-3333-4333-8333-333333333333"
+set_service_context xray
+render_reality_xhttp_config "$XRAY_CONFIG" "$owner_uuid" 8443 "www.example.com:443" "www.example.com" "privkey" "0123456789abcdef" /test auto
+PRIMARY_LINK="$(build_reality_xhttp_link "$owner_uuid" 203.0.113.10 8443 www.example.com pubkey 0123456789abcdef /test auto)"
+save_links
+save_state "$PROFILE_REALITY_XHTTP" 8443 "$owner_uuid"
+ensure_xray_users_file "$owner_uuid"
+
+SEKAI_TEST_XRAY_ACTIVE=1
+new_uuid() { printf '%s\n' "$bob_uuid"; }
+xray() { return 0; }
+xray_api_add_user() { printf 'api-add %s\n' "$1" >>"$EVENTS"; return 0; }
+xray_api_remove_user() { printf 'api-rm %s\n' "$1" >>"$EVENTS"; return 0; }
+
+xray_user_add bob 1 >/dev/null
+jq -e '.inbounds[0].settings.clients[] | select(.email == "bob") | has("flow") | not' "$XRAY_CONFIG" >/dev/null
+
+# Set billing day to 15
+do_quota_day 15 >/dev/null
+jq -e '.resetDay == 15' "$XRAY_USERS_FILE" >/dev/null
+
+# Simulate bob over 1 GB
+jq '.cycleKey = "2026-10" | .users |= map(if .name == "bob" then . + {usedBytes: 1500000000, quotaExceeded: true} else . end)' "$XRAY_USERS_FILE" >"$2/u.tmp" && mv "$2/u.tmp" "$XRAY_USERS_FILE"
+sync_xray_config_clients_from_users
+
+# Raising bob's quota to 2 GB immediately restores bob
+SEKAI_TEST_STATS_JSON='{}'
+xray_user_set_quota bob 2 >/dev/null
+jq -e '.users[] | select(.name == "bob") | .quotaExceeded == false' "$XRAY_USERS_FILE" >/dev/null
+jq -e '.inbounds[0].settings.clients | length == 2' "$XRAY_CONFIG" >/dev/null
+
+# Manual disable / enable
+xray_user_toggle disable bob >/dev/null
+jq -e '.inbounds[0].settings.clients | length == 1' "$XRAY_CONFIG" >/dev/null
+xray_user_toggle enable bob >/dev/null
+jq -e '.inbounds[0].settings.clients | length == 2' "$XRAY_CONFIG" >/dev/null
+
+# Cannot delete primary owner account even when bob exists
+if (xray_user_del owner); then exit 9; fi
+
+# Table rendering with progress bar works cleanly
+show_xray_users >"$2/table.out"
+grep -q 'owner' "$2/table.out"
+grep -q 'bob' "$2/table.out"
+
+# Delete bob succeeds, and deleting last user (owner) is rejected
+xray_user_del bob >/dev/null
+jq -e '.users | length == 1' "$XRAY_USERS_FILE" >/dev/null
+if (xray_user_del owner); then exit 9; fi
+''')
+
+    def test_v7_legacy_xray_config_auto_upgrades_for_quota(self):
+        self.shell(r'''
+owner_uuid="11111111-1111-4111-8111-111111111111"
+set_service_context xray
+# Simulate a v7 config without stats/api/policy/email
+jq -n --arg id "$owner_uuid" '{
+  log: {loglevel: "warning"},
+  inbounds: [{tag: "vless-reality-raw", listen: "::", port: 8443, protocol: "vless", settings: {clients: [{id: $id, flow: "xtls-rprx-vision"}], decryption: "none"}}],
+  outbounds: [{tag: "direct", protocol: "freedom"}]
+}' >"$XRAY_CONFIG"
+save_state "$PROFILE_REALITY_RAW" 8443 "$owner_uuid"
+SEKAI_TEST_XRAY_ACTIVE=0
+xray() { return 0; }
+
+ensure_xray_quota_ready
+jq -e '.stats == {} and .api.listen == "127.0.0.1:10085" and .inbounds[0].settings.clients[0].email == "owner" and .inbounds[0].settings.clients[0].level == 0' "$XRAY_CONFIG" >/dev/null
+jq -e '.users[0].name == "owner" and .users[0].uuid == "'"$owner_uuid"'" and .users[0].quotaBytes == 0' "$XRAY_USERS_FILE" >/dev/null
+''')
+
+    def test_v8_bugfixes_restart_budget_cf_h3_strip_and_filtered_links(self):
+        self.shell(r'''
+# 1. do_restart naive passes budget=30
+set_service_context naive
+save_state "$PROFILE_NAIVE" 443 "" example.com sekai
+PRIMARY_LINK="https://sekai:pass@example.com:443"
+SECONDARY_LINK=""
+save_links
+wait_for_managed_listener() { printf 'wait %s %s %s\n' "$1" "$2" "$3" >>"$EVENTS"; return 0; }
+do_restart naive >/dev/null
+grep -qx 'wait caddy-naive 443 30' "$EVENTS"
+
+# 2. show_links filters by service
+set_service_context xray
+save_state "$PROFILE_CF" 443 "11111111-1111-4111-8111-111111111111" example.com
+PRIMARY_LINK="$(build_cf_link 11111111-1111-4111-8111-111111111111 example.com 443 example.com /path packet-up 'h2,http/1.1' 'Sekai-CF-XHTTP')"
+SECONDARY_LINK="$(build_cf_link 11111111-1111-4111-8111-111111111111 example.com 443 example.com /path packet-up h3 'Sekai-CF-XHTTP-H3')"
+save_links
+show_links naive >"$2/naive-only.out"
+grep -q 'https://sekai:pass@example.com:443' "$2/naive-only.out"
+! grep -q 'vless://' "$2/naive-only.out"
+
+# 3. CF XHTTP port change from 443 -> 8443 removes H3 secondary link
+render_cf_config "$XRAY_CONFIG" "11111111-1111-4111-8111-111111111111" 443 example.com /path packet-up
+prompt_with_validator() { PROMPT_RESULT=8443; }
+ensure_port_available_for_service() { :; }
+xray() { return 0; }
+restart_xray() { return 0; }
+wait_for_xray_listener() { return 0; }
+open_firewall() { :; }
+modify_profile_port "$PROFILE_CF" >/dev/null
+grep -q ':8443?' "$SEKAI_LINKS"
+! grep -q 'alpn=h3' "$SEKAI_LINKS"
+''')
+
+
+if __name__ == "__main__":
+    unittest.main()
