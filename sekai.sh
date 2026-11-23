@@ -3578,18 +3578,22 @@ xray_api_statsquery_reset() {
 }
 
 xray_api_add_user() {
-  local name="$1" uuid="$2" tag use_flow="false" work payload
+  local name="$1" uuid="$2" tag port use_flow="false" work payload output
   tag="$(xray_inbound_tag)" || return 1
   [[ -n "$tag" ]] || return 1
+  port="$(jq -r '.inbounds[0].port // 8443' "$XRAY_CONFIG" 2>/dev/null || echo 8443)"
+  valid_port "$port" || port=8443
   xray_profile_uses_vision_flow && use_flow="true"
   work="$(mktemp -d /tmp/sekai.adu.XXXXXX)"
   cleanup_paths+=("$work")
   payload="${work}/user.json"
-  jq -n --arg tag "$tag" --arg id "$uuid" --arg email "$name" --argjson useFlow "$use_flow" '{
+  jq -n --arg tag "$tag" --argjson port "$port" --arg id "$uuid" --arg email "$name" --argjson useFlow "$use_flow" '{
     inbounds: [{
       tag: $tag,
+      port: $port,
       protocol: "vless",
       settings: {
+        decryption: "none",
         clients: [
           if $useFlow then
             {id: $id, email: $email, level: 0, flow: "xtls-rprx-vision"}
@@ -3600,14 +3604,16 @@ xray_api_add_user() {
       }
     }]
   }' >"$payload" || return 1
-  xray api adu --server="$XRAY_API_SERVER" "$payload" >/dev/null 2>&1
+  output="$(xray api adu --server="$XRAY_API_SERVER" "$payload" 2>&1)" || return 1
+  grep -Eq 'Added [1-9][0-9]* user\(s\) in total\.' <<<"$output"
 }
 
 xray_api_remove_user() {
-  local name="$1" tag
+  local name="$1" tag output
   tag="$(xray_inbound_tag)" || return 1
   [[ -n "$tag" ]] || return 1
-  xray api rmu --server="$XRAY_API_SERVER" -tag "$tag" "$name" >/dev/null 2>&1
+  output="$(xray api rmu --server="$XRAY_API_SERVER" -tag "$tag" "$name" 2>&1)" || return 1
+  grep -Eq 'Removed [1-9][0-9]* user\(s\) in total\.' <<<"$output"
 }
 
 sync_xray_config_clients_from_users() {

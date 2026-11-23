@@ -255,5 +255,39 @@ jq -e '.users | length == 1 and .[0].name == "owner"' "$XRAY_USERS_FILE" >/dev/n
 ''')
 
 
+    def test_xray_api_adu_includes_port_decryption_and_detects_zero_added(self):
+        self.shell(r'''
+owner_uuid="11111111-1111-4111-8111-111111111111"
+friend_uuid="55555555-5555-4555-8555-555555555555"
+set_service_context xray
+render_reality_raw_config "$XRAY_CONFIG" "$owner_uuid" 8443 "www.example.com:443" "www.example.com" "privkey" "0123456789abcdef"
+save_state "$PROFILE_REALITY_RAW" 8443 "$owner_uuid"
+
+# 1. adu payload must include port, decryption=none, .json suffix, and return 0 only when Added >= 1
+xray() {
+  if [[ "$1" == "api" && "$2" == "adu" ]]; then
+    local payload="$4"
+    [[ "$payload" == *.json ]] || return 2
+    jq -e '.inbounds[0].port == 8443 and .inbounds[0].settings.decryption == "none" and .inbounds[0].settings.clients[0].email == "alice"' "$payload" >/dev/null || return 3
+    echo "Added 1 user(s) in total."
+    return 0
+  elif [[ "$1" == "api" && "$2" == "rmu" ]]; then
+    echo "Removed 0 user(s) in total."
+    return 0
+  fi
+}
+xray_api_add_user alice "$friend_uuid"
+if xray_api_remove_user alice; then exit 9; fi
+
+# 2. If adu exits 0 with "Added 0 user(s) in total.", xray_api_add_user must fail so caller restarts Xray
+xray() {
+  echo "failed to build config: simulated"
+  echo "Added 0 user(s) in total."
+  return 0
+}
+if xray_api_add_user alice "$friend_uuid"; then exit 9; fi
+''')
+
+
 if __name__ == "__main__":
     unittest.main()
