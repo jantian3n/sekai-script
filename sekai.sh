@@ -36,9 +36,11 @@
 #     - 新增 sekai users / user / quota-day / quota-sync / restore 命令与交互子菜单
 #     - 体验与健壮性优化：菜单顶部实时状态栏与分组、子壳容错不踢出菜单、sekai link [xray|naive]、依赖快速检测、Naive 重启 30s 超时修复、Naive 配置先校验后替换、CF 非 443 改端口自动清理 H3 副链接、status/doctor 增强
 
+#   v8.0.1：Naive 构建使用磁盘临时目录，菜单操作结束即清理，候选结果写入失败时提示存储错误。
+
 set -Eeuo pipefail
 
-SCRIPT_VERSION="8.0.0"
+SCRIPT_VERSION="8.0.1"
 SCRIPT_MARKER="SEKAI_MANAGED_SCRIPT=1"
 SEKAI_BIN="/usr/local/bin/sekai"
 SEKAI_DIR="/usr/local/etc/sekai"
@@ -74,6 +76,7 @@ NAIVE_BIN="/usr/local/bin/caddy-naive"
 NAIVE_XCADDY_BIN="/usr/local/bin/xcaddy"
 NAIVE_GO_DIR="/usr/local/lib/sekai-go"
 NAIVE_GO_BIN="${NAIVE_GO_DIR}/bin/go"
+NAIVE_BUILD_ROOT="/var/tmp"
 NAIVE_GO_RELEASES_URL="https://go.dev/dl/?mode=json"
 NAIVE_UNIT="/etc/systemd/system/caddy-naive.service"
 NAIVE_SERVICE="caddy-naive"
@@ -152,7 +155,7 @@ cleanup() {
   for path in "${cleanup_paths[@]-}"; do
     [[ -n "$path" && -e "$path" ]] || continue
     case "$path" in
-      /tmp/sekai.*|"${SEKAI_STAGING}/"*|"${SEKAI_DIR}/.sekai-file."*|"${XRAY_CONFIG_DIR}/.sekai-file."*|"${XRAY_CERT_DIR}/.sekai-file."*|"${NAIVE_CONFIG_DIR}/.sekai-file."*|"${NAIVE_CERT_DIR}/.sekai-file."*|"${NAIVE_SITE_ROOT}/.sekai-file."*|/etc/systemd/system/.sekai-file.*|/usr/local/bin/.sekai.*)
+      "${NAIVE_BUILD_ROOT}"/sekai.build.??????|/tmp/sekai.*|"${SEKAI_STAGING}/"*|"${SEKAI_DIR}/.sekai-file."*|"${XRAY_CONFIG_DIR}/.sekai-file."*|"${XRAY_CERT_DIR}/.sekai-file."*|"${NAIVE_CONFIG_DIR}/.sekai-file."*|"${NAIVE_CERT_DIR}/.sekai-file."*|"${NAIVE_SITE_ROOT}/.sekai-file."*|/etc/systemd/system/.sekai-file.*|/usr/local/bin/.sekai.*|/usr/local/bin/.sekai-file.*)
         chmod -R u+w -- "$path" 2>/dev/null || true
         rm -rf -- "$path"
         ;;
@@ -318,8 +321,22 @@ naive_go_arch() {
   esac
 }
 
+with_naive_build_workspace() (
+  local work
+  work="$(mktemp -d "${NAIVE_BUILD_ROOT}/sekai.build.XXXXXX")" \
+    || die "无法在 ${NAIVE_BUILD_ROOT} 创建构建目录，请检查可用空间和权限。"
+  cleanup_paths=("$work")
+  trap cleanup EXIT
+  export TMPDIR="$work"
+  "$@" "$work"
+)
+
 install_naive_go_toolchain() {
-  local arch metadata version release filename sha256 work archive
+  with_naive_build_workspace download_naive_go_toolchain
+}
+
+download_naive_go_toolchain() {
+  local work="$1" arch metadata version release filename sha256 archive
   arch="$(naive_go_arch)"
   info "系统 Go 版本过旧，准备安装兼容 Go 1.21+ 的官方工具链……"
   metadata="$(curl -fsSL --proto '=https' --tlsv1.2 "$NAIVE_GO_RELEASES_URL")" \
@@ -335,8 +352,6 @@ install_naive_go_toolchain() {
   IFS=$'\t' read -r filename sha256 <<<"$release"
   [[ -n "${filename:-}" && -n "${sha256:-}" ]] \
     || die "Go 官方发布清单中未找到 linux/${arch} 安装包。"
-  work="$(mktemp -d /tmp/sekai.go.XXXXXX)"
-  cleanup_paths+=("$work")
   archive="${work}/${filename}"
   curl -fL --proto '=https' --tlsv1.2 "https://go.dev/dl/${filename}" -o "$archive" \
     || die "Go 工具链下载失败。"
@@ -451,37 +466,35 @@ install_caddy_naive() {
 }
 
 build_naive_caddy_binary() {
-  local work stage_bin go_command go_path go_cache xcaddy_current
+  with_naive_build_workspace compile_naive_caddy
+}
+
+compile_naive_caddy() {
+  local work="$1" stage_bin go_command xcaddy_current
   go_command="$(naive_go_command)" || die "没有可用的 Go 1.21+ 工具链。"
   info "构建 Caddy ${CADDY_VERSION}（forwardproxy@${FORWARDPROXY_COMMIT}）……"
-  work="$(mktemp -d /tmp/sekai.caddy-naive.XXXXXX)"
-  cleanup_paths+=("$work")
-  go_path="${work}/gopath"
-  go_cache="${work}/gocache"
-  install -d -m 700 "$go_path" "$go_cache"
+  export GOTMPDIR="$work" GOPATH="${work}/gopath" GOCACHE="${work}/gocache"
+  export GOMODCACHE="${GOPATH}/pkg/mod" GOTOOLCHAIN=auto
+  install -d -m 700 "$GOPATH" "$GOCACHE" || die "无法创建 Go 构建缓存。"
   xcaddy_current="$(installed_xcaddy_version || true)"
   if [[ ! -x "$NAIVE_XCADDY_BIN" || "$xcaddy_current" != *"${XCADDY_VERSION}"* ]]; then
     GOBIN="$(dirname "$NAIVE_XCADDY_BIN")" \
-      GOPATH="$go_path" GOCACHE="$go_cache" \
-      GOTOOLCHAIN=auto "$go_command" install "github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}" \
+      "$go_command" install "github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}" \
       || die "xcaddy 安装失败。"
   fi
   [[ -x "$NAIVE_XCADDY_BIN" ]] || die "xcaddy 安装后不可执行。"
   stage_bin="${work}/caddy"
   if ! (cd "$work" && PATH="$(dirname "$go_command"):${PATH}" \
-      GOPATH="$go_path" GOCACHE="$go_cache" \
-      GOTOOLCHAIN=auto "$NAIVE_XCADDY_BIN" build "$CADDY_VERSION" \
+      "$NAIVE_XCADDY_BIN" build "$CADDY_VERSION" \
       --output "$stage_bin" \
       --with "$NAIVE_FORWARDPROXY_MODULE"); then
-    chmod -R u+w "$work" 2>/dev/null || true
-    die "Naive Caddy 构建失败。"
+    die "Naive Caddy 构建失败。构建目录位于 ${NAIVE_BUILD_ROOT}，请检查上方编译错误和该分区的剩余空间。"
   fi
-  chmod -R u+w "$work" 2>/dev/null || true
   [[ -x "$stage_bin" ]] || die "Naive Caddy 构建产物不存在。"
   "$stage_bin" list-modules --skip-standard 2>/dev/null \
     | grep -F 'http.handlers.forward_proxy' >/dev/null \
     || die "构建完成但未发现 forward_proxy 模块。"
-  install -m 755 "$stage_bin" "$NAIVE_BIN"
+  atomic_install_file "$stage_bin" "$NAIVE_BIN" 755 || die "无法安装构建完成的 Caddy。"
   info "$(installed_naive_caddy_version)"
   ensure_naive_service_user
 }
@@ -1218,7 +1231,8 @@ choose_from_result_directory() {
   combined="${directory}/combined.txt"
   find "$directory" -maxdepth 1 -type f -name 'result.*' -exec cat {} + 2>/dev/null \
     | sort -n -t '|' -k1,1 \
-    | awk -F'|' '!seen[$2 FS $3 FS $4]++' >"$combined"
+    | awk -F'|' '!seen[$2 FS $3 FS $4]++' >"$combined" \
+    || die "候选结果汇总失败，请检查 ${directory} 的可用空间和读写权限。"
   [[ -s "$combined" ]] || return 1
   blue "$title"
   while IFS='|' read -r rtt endpoint server_name candidate_port; do
@@ -1254,15 +1268,21 @@ select_curated_target() {
     archive.ubuntu.com
     store.steampowered.com
   )
-  local directory domain index=0
-  directory="$(mktemp -d /tmp/sekai.candidates.XXXXXX)"
+  local directory domain index=0 pid write_failed=0
+  local -a workers=()
+  directory="$(mktemp -d /tmp/sekai.candidates.XXXXXX)" \
+    || die "无法在 /tmp 创建候选结果目录，请检查可用空间和写入权限。"
   cleanup_paths+=("$directory")
   info "并发探测内置 REALITY 候选站……"
   for domain in "${candidates[@]}"; do
     index=$((index + 1))
     probe_candidate_worker "$domain" "$domain" 443 "${directory}/result.${index}" &
+    workers+=("$!")
   done
-  wait || true
+  for pid in "${workers[@]}"; do
+    wait "$pid" || write_failed=1
+  done
+  (( write_failed == 0 )) || die "候选结果写入失败，请检查 ${directory} 的可用空间和写入权限。"
   choose_from_result_directory "$directory" "可用 REALITY 目标（按握手延迟排序）" \
     || die "没有候选站同时满足 TLS 1.3、HTTP/2、X25519 和证书校验。"
 }
@@ -1322,7 +1342,8 @@ select_neighbor_target() {
   read -r -p "输入 SCAN 继续: " token || die "输入已中断。"
   [[ "$token" == "SCAN" ]] || die "已取消邻居扫描。"
 
-  directory="$(mktemp -d /tmp/sekai.neighbors.XXXXXX)"
+  directory="$(mktemp -d /tmp/sekai.neighbors.XXXXXX)" \
+    || die "无法在 /tmp 创建候选结果目录，请检查可用空间和写入权限。"
   cleanup_paths+=("$directory")
   info "开始扫描 ${a}.${b}.${c}.0/24，并发 ${NEIGHBOR_CONCURRENCY}，单地址超时 ${NEIGHBOR_TIMEOUT}s……"
   for last in $(seq 1 254); do
@@ -3292,9 +3313,9 @@ rebuild_or_upgrade_naive_caddy() {
   install_dependencies
   install_naive_dependencies
   local previous was_active=0 port=""
-  previous="$(mktemp /tmp/sekai.caddy-naive-prev.XXXXXX)"
+  previous="$(mktemp "${SEKAI_STAGING}/caddy-naive-prev.XXXXXX")" || die "无法创建 Caddy 回滚文件。"
   cleanup_paths+=("$previous")
-  cp -p "$NAIVE_BIN" "$previous"
+  cp -p "$NAIVE_BIN" "$previous" || die "无法保存旧版 Caddy。"
   if managed_service_is_active "$NAIVE_SERVICE"; then
     was_active=1
     [[ -f "$SEKAI_STATE" ]] && port="$(jq -r '.port // empty' "$SEKAI_STATE" 2>/dev/null || true)"
@@ -4222,6 +4243,8 @@ run_menu_action() {
   set +e
   (
     set -Eeuo pipefail
+    cleanup_paths=()
+    trap cleanup EXIT
     "$@"
   )
   MENU_ACTION_RC=$?
@@ -4431,6 +4454,21 @@ self_test() {
   local nul_filtered ss_fixture signal_targets delete_backup dummy_pid
   work="$(mktemp -d /tmp/sekai.self-test.XXXXXX)"
   cleanup_paths+=("$work")
+  SEKAI_BIN="${work}/bin/sekai"
+  SEKAI_DIR="${work}/runtime"
+  set_service_context xray
+  SEKAI_BACKUPS="${SEKAI_DIR}/backups"
+  SEKAI_STAGING="${SEKAI_DIR}/staging"
+  XRAY_USERS_FILE="${SEKAI_DIR}/xray-users.json"
+  XRAY_USERS_LOCK="${SEKAI_DIR}/.xray-users.lock"
+  SEKAI_QUOTA_SERVICE="${work}/sekai-quota.service"
+  SEKAI_QUOTA_TIMER="${work}/sekai-quota.timer"
+  XRAY_CONFIG_DIR="${work}/xray"
+  XRAY_CONFIG="${XRAY_CONFIG_DIR}/config.json"
+  XRAY_CERT_DIR="${XRAY_CONFIG_DIR}/cert"
+  XRAY_CERT="${XRAY_CERT_DIR}/cert.pem"
+  XRAY_KEY="${XRAY_CERT_DIR}/key.pem"
+  NAIVE_CLIENT_CONFIG="${SEKAI_DIR}/naive-client.json"
   cf="${work}/cf.json"
   raw="${work}/raw.json"
   xhttp="${work}/xhttp.json"
@@ -4603,7 +4641,6 @@ self_test() {
   assert_test "自签证书 SAN" bash -c "openssl x509 -in '$cert' -noout -checkhost example.com | grep -q 'does match'"
   assert_test "自签证书私钥匹配" certificate_key_match "$cert" "$key"
 
-  SEKAI_BIN="${work}/bin/sekai"
   SEKAI_SKIP_SELF_INSTALL=0
   install_self >/dev/null
   assert_test "sekai 自安装标记" is_managed_script "$SEKAI_BIN"
@@ -4611,16 +4648,6 @@ self_test() {
   [[ "$(sha256sum "$SEKAI_BIN" | awk '{print $1}')" == "$original_hash" ]] \
     || die "sekai 自安装副本与源文件不一致。"
 
-  SEKAI_DIR="${work}/runtime"
-  set_service_context xray
-  SEKAI_BACKUPS="${SEKAI_DIR}/backups"
-  SEKAI_STAGING="${SEKAI_DIR}/staging"
-  NAIVE_CLIENT_CONFIG="${SEKAI_DIR}/naive-client.json"
-  XRAY_CONFIG_DIR="${work}/xray"
-  XRAY_CONFIG="${XRAY_CONFIG_DIR}/config.json"
-  XRAY_CERT_DIR="${XRAY_CONFIG_DIR}/cert"
-  XRAY_CERT="${XRAY_CERT_DIR}/cert.pem"
-  XRAY_KEY="${XRAY_CERT_DIR}/key.pem"
   ensure_directories
   install -d -m 750 "$XRAY_CERT_DIR"
   printf '%s\n' old-config >"$XRAY_CONFIG"

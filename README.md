@@ -14,6 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/jantian3n/sekai-script/main/sekai.s
 > 首次运行会自动安装为 `/usr/local/bin/sekai`，之后直接在终端输入 `sekai` 即可打开管理面板。
 > 如需更新到最新版脚本，重新执行上面同一行命令即可平滑覆盖 `/usr/local/bin/sekai`。
 
+从 v8.0.1 起，Naive Caddy 的编译缓存和 Go 工具链下载包使用 `/var/tmp` 下的独立目录，操作结束后自动清理。编译前可用 `df -h /var/tmp` 查看可用空间。
+
 ## 常用命令
 
 ```bash

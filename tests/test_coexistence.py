@@ -11,6 +11,9 @@ PRELUDE = r'''
 set -Eeuo pipefail
 source "$1" help >/dev/null
 SEKAI_DIR="$2/runtime"; SEKAI_BACKUPS="$SEKAI_DIR/backups"; SEKAI_STAGING="$SEKAI_DIR/staging"
+SEKAI_BIN="$2/bin/sekai"
+XRAY_USERS_FILE="$SEKAI_DIR/xray-users.json"; XRAY_USERS_LOCK="$SEKAI_DIR/.xray-users.lock"
+SEKAI_QUOTA_SERVICE="$2/sekai-quota.service"; SEKAI_QUOTA_TIMER="$2/sekai-quota.timer"
 SEKAI_STATE="$SEKAI_DIR/state.json"; SEKAI_LINKS="$SEKAI_DIR/share-links.txt"
 XRAY_CONFIG_DIR="$2/xray"; XRAY_CONFIG="$XRAY_CONFIG_DIR/config.json"; XRAY_CERT_DIR="$XRAY_CONFIG_DIR/cert"
 XRAY_CERT="$XRAY_CERT_DIR/cert.pem"; XRAY_KEY="$XRAY_CERT_DIR/key.pem"
@@ -46,7 +49,7 @@ set_service_context xray; [[ "$(default_listen_port)" == 8443 ]]
 save_state "$PROFILE_REALITY_RAW" 8443 uuid
 set_service_context naive; [[ "$(saved_state_field domain)" == example.com ]]; grep -qx naive-link "$SEKAI_LINKS"
 set_service_context xray; [[ "$(saved_state_field port)" == 8443 ]]; grep -qx xray-link "$SEKAI_LINKS"
-[[ "$(stat -f %Lp "$SEKAI_STATE" 2>/dev/null || stat -c %a "$SEKAI_STATE")" == 600 ]]
+[[ -n "$(find "$SEKAI_STATE" -type f -perm 0600 -print)" ]]
 ''')
 
     def test_legacy_migration_never_reimports_removed_service(self):
@@ -99,7 +102,12 @@ grep -qx new-naive "$NAIVE_CONFIG"; grep -qx new-naive-link "$SEKAI_DIR/naive-li
 set_service_context naive; save_state naive 443 '' example.com user; PRIMARY_LINK=naive; save_links
 printf naive >"$NAIVE_CONFIG"
 set_service_context xray; save_state "$PROFILE_REALITY_RAW" 8443 uuid; PRIMARY_LINK=xray; save_links
+for file in "$XRAY_USERS_FILE" "$XRAY_USERS_LOCK" "$SEKAI_QUOTA_SERVICE" "$SEKAI_QUOTA_TIMER"; do
+  [[ "$file" == "$2/"* ]] || { echo "Unsafe test fixture: $file" >&2; exit 1; }
+  touch "$file"
+done
 printf xray >"$XRAY_CONFIG"; remove_active_profile_files
+[[ ! -e "$XRAY_USERS_FILE" && ! -e "$XRAY_USERS_LOCK" && ! -e "$SEKAI_QUOTA_SERVICE" && ! -e "$SEKAI_QUOTA_TIMER" ]]
 [[ ! -f "$XRAY_CONFIG" && ! -f "$SEKAI_STATE" ]]
 set_service_context naive; [[ "$(saved_state_field port)" == 443 ]]; grep -qx naive "$SEKAI_LINKS"; grep -qx naive "$NAIVE_CONFIG"
 ''')
@@ -265,17 +273,33 @@ grep -qx old-config "$NAIVE_CONFIG"; grep -qx old-site "$NAIVE_SITE_ROOT/index.h
 grep -qx xray "$XRAY_CONFIG"; ! grep -q xray "$EVENTS"
 """)
 
-    def test_internal_self_test_never_calls_host_systemctl(self):
+    def test_internal_self_test_preserves_host_services_and_files(self):
         with tempfile.TemporaryDirectory(prefix='sekai.self-test.', dir='/tmp') as folder:
             directory = Path(folder)
             stub = directory / 'systemctl'
             stub.write_text('#!/bin/sh\necho called >>"$SYSTEMCTL_CALLS"\nexit 1\n')
             stub.chmod(0o755)
+            remove = directory / 'rm'
+            remove.write_text('''#!/bin/sh
+for arg do
+  case "$arg" in
+    /usr/local/*|/etc/*|/var/lib/*|/var/www/*)
+      echo "$arg" >>"$BLOCKED_REMOVALS"
+      exit 1 ;;
+  esac
+done
+command -p rm "$@"
+''')
+            remove.chmod(0o755)
+            removals = directory / 'blocked-removals'
             events = directory / 'events'
             result = subprocess.run(['bash', str(SCRIPT), '__self-test'], text=True,
                                     capture_output=True, env={**os.environ,
                                     'PATH': str(directory) + os.pathsep + os.environ['PATH'],
-                                    'SYSTEMCTL_CALLS': str(events), 'SEKAI_TEST_MODE': '1'})
+                                    'SYSTEMCTL_CALLS': str(events), 'BLOCKED_REMOVALS': str(removals),
+                                    'SEKAI_TEST_MODE': '1'})
+            if removals.exists():
+                self.fail('Self-test attempted host file removal: ' + removals.read_text())
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(events.exists(), 'Self-test called the host systemctl')
 
