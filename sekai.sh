@@ -37,10 +37,11 @@
 #     - 体验与健壮性优化：菜单顶部实时状态栏与分组、子壳容错不踢出菜单、sekai link [xray|naive]、依赖快速检测、Naive 重启 30s 超时修复、Naive 配置先校验后替换、CF 非 443 改端口自动清理 H3 副链接、status/doctor 增强
 
 #   v8.0.1：Naive 构建使用磁盘临时目录，菜单操作结束即清理，候选结果写入失败时提示存储错误。
+#   v8.0.2：Naive 分享链接适配 v2rayN 剪贴板（naive+https://）与小火箭 HTTP2+填充（http2://），naive-client.json 保留原版 https://。
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="8.0.1"
+SCRIPT_VERSION="8.0.2"
 SCRIPT_MARKER="SEKAI_MANAGED_SCRIPT=1"
 SEKAI_BIN="/usr/local/bin/sekai"
 SEKAI_DIR="/usr/local/etc/sekai"
@@ -985,7 +986,31 @@ apply_reality_target_patch() {
 rewrite_links_port() {
   local source="$1" destination="$2" new_port="$3"
   valid_port "$new_port" || return 1
-  sed -E "s/@(\[[0-9a-fA-F:]+\]|[^:@/?#]+):[0-9]+/@\1:${new_port}/" "$source" >"$destination"
+  local line encoded suffix b64_std pad_len decoded rewritten reencoded
+  : >"$destination" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == http2://* && "$line" != http2://*:*@* ]]; then
+      encoded="${line#http2://}"
+      suffix=""
+      if [[ "$encoded" == *[\?#]* ]]; then
+        suffix="${encoded#"${encoded%%[\?#]*}"}"
+        encoded="${encoded%%[\?#]*}"
+      fi
+      b64_std="$(printf '%s' "$encoded" | tr '_-' '/+')"
+      pad_len=$(( (4 - ${#b64_std} % 4) % 4 ))
+      while (( pad_len > 0 )); do
+        b64_std="${b64_std}="
+        pad_len=$((pad_len - 1))
+      done
+      if decoded="$(printf '%s' "$b64_std" | base64 -d 2>/dev/null)" && [[ "$decoded" == *@*:* ]]; then
+        rewritten="$(printf '%s' "$decoded" | sed -E "s/@(\[[0-9a-fA-F:]+\]|[^:@/?#]+):[0-9]+/@\1:${new_port}/")"
+        reencoded="$(printf '%s' "$rewritten" | base64 | tr '+/' '-_' | tr -d '\r\n')"
+        printf 'http2://%s%s\n' "$reencoded" "$suffix" >>"$destination"
+        continue
+      fi
+    fi
+    printf '%s\n' "$line" | sed -E "s/@(\[[0-9a-fA-F:]+\]|[^:@/?#]+):[0-9]+/@\1:${new_port}/" >>"$destination"
+  done <"$source"
 }
 
 rewrite_links_sni() {
@@ -1707,16 +1732,35 @@ build_reality_xhttp_link() {
 
 build_naive_link() {
   local username="$1" password="$2" address="$3" port="$4"
-  printf 'https://%s:%s@%s\n' "$username" "$password" "$(host_port "$address" "$port")"
+  printf 'naive+https://%s:%s@%s?security=tls&sni=%s&padding=true#%s\n' \
+    "$(urlencode "$username")" "$(urlencode "$password")" \
+    "$(host_port "$address" "$port")" "$(urlencode "$address")" \
+    "$(urlencode 'Sekai-Naive')"
+}
+
+build_naive_shadowrocket_link() {
+  local username="$1" password="$2" address="$3" port="$4" payload
+  payload="$(printf '%s:%s@%s' "$username" "$password" "$(host_port "$address" "$port")" | base64 | tr '+/' '-_' | tr -d '\r\n')"
+  printf 'http2://%s?peer=%s&padding=1#%s\n' \
+    "$payload" "$(urlencode "$address")" "$(urlencode 'Sekai-Naive')"
+}
+
+naive_client_proxy_from_link() {
+  local link="$1"
+  link="${link#naive+}"
+  link="${link%%#*}"
+  link="${link%%\?*}"
+  printf '%s' "$link"
 }
 
 save_naive_client_config() {
-  local stage proxy_file
+  local stage proxy_file proxy_url
   stage="$(mktemp "${SEKAI_STAGING}/naive-client.XXXXXX")"
   cleanup_paths+=("$stage")
   proxy_file="$(mktemp /tmp/sekai.jqarg.XXXXXX)"
   cleanup_paths+=("$proxy_file")
-  printf '%s' "$PRIMARY_LINK" >"$proxy_file"
+  proxy_url="$(naive_client_proxy_from_link "$PRIMARY_LINK")"
+  printf '%s' "$proxy_url" >"$proxy_file"
   jq -n \
     --arg listen "socks://127.0.0.1:1080" \
     --rawfile proxy "$proxy_file" \
@@ -2513,17 +2557,37 @@ show_context_links() {
   links="$(service_links_path "$SERVICE_CONTEXT")"
   [[ -s "$links" ]] || { warn "${SERVICE_CONTEXT} 尚未生成分享链接。"; return 0; }
   blue "========================== 分享链接 =========================="
-  local link index=0
+  local link index=0 qr_target="" qr_title="主链接二维码：" sr_link=""
   while IFS= read -r link; do
     [[ -n "$link" ]] || continue
     index=$((index + 1))
-    green "链接 ${index}:"
+    if [[ "$SERVICE_CONTEXT" == naive ]]; then
+      case "$link" in
+        naive+https://*|naive+quic://*|naive://*)
+          green "链接 ${index}（v2rayN / sing-box / NekoBox 剪贴板）："
+          ;;
+        http2://*)
+          green "链接 ${index}（Shadowrocket 小火箭 HTTP2+填充）："
+          sr_link="$link"
+          ;;
+        *)
+          green "链接 ${index}:"
+          ;;
+      esac
+    else
+      green "链接 ${index}:"
+    fi
     yellow "$link"
+    [[ -z "$qr_target" ]] && qr_target="$link"
   done <"$links"
   if command -v qrencode >/dev/null 2>&1; then
     echo
-    green "主链接二维码："
-    qrencode -t ANSIUTF8 "$(head -n 1 "$links")"
+    if [[ "$SERVICE_CONTEXT" == naive && -n "$sr_link" ]]; then
+      qr_target="$sr_link"
+      qr_title="小火箭扫码二维码（HTTP2+填充）："
+    fi
+    green "$qr_title"
+    qrencode -t ANSIUTF8 "$qr_target"
   else
     warn "未安装 qrencode，无法显示二维码（运行 apt-get update && apt-get install -y qrencode 即可启用）。"
   fi
@@ -2737,7 +2801,7 @@ configure_naive() {
   render_naive_caddyfile "$stage_config" "$domain" "$port" "$username" "$password" "$tls_mode" "$tls_email"
   address="$domain"
   PRIMARY_LINK="$(build_naive_link "$username" "$password" "$address" "$port")"
-  SECONDARY_LINK=""
+  SECONDARY_LINK="$(build_naive_shadowrocket_link "$username" "$password" "$address" "$port")"
   deploy_naive "$PROFILE_NAIVE" "$stage_config" "$port" "$domain" "$username" "$stage_cert" "$stage_key"
   open_firewall "$port"
   [[ "$tls_mode" == "acme" ]] && open_firewall 80
@@ -4712,6 +4776,11 @@ self_test() {
   PRIMARY_LINK="$(build_reality_xhttp_link "$uuid" 203.0.113.10 443 www.example.com public-key 0123456789abcdef /0123456789abcdef auto)"
   [[ "$PRIMARY_LINK" != *'flow='* ]] || die "XHTTP REALITY 分享链接不应包含 flow。"
   PRIMARY_LINK="$(build_naive_link sekai password example.com 443)"
+  [[ "$PRIMARY_LINK" == "naive+https://sekai:password@example.com:443?security=tls&sni=example.com&padding=true#Sekai-Naive" ]] \
+    || die "Naive v2rayN 分享链接格式不正确。"
+  SECONDARY_LINK="$(build_naive_shadowrocket_link sekai password example.com 443)"
+  [[ "$SECONDARY_LINK" == http2://*"?peer=example.com&padding=1#Sekai-Naive" ]] \
+    || die "Naive 小火箭分享链接格式不正确。"
   save_naive_client_config
   assert_test "Naive 客户端配置 JSON" jq -e '.proxy == "https://sekai:password@example.com:443"' "$NAIVE_CLIENT_CONFIG"
   save_state "$PROFILE_NAIVE" 443 "" example.com sekai
@@ -4727,10 +4796,13 @@ self_test() {
 
   printf '%s\n' \
     "$(build_reality_raw_link "$uuid" 2001:db8::1 443 www.example.com public-key 0123456789abcdef)" \
-    "$(build_naive_link sekai password example.com 443)" >"${work}/links.in"
+    "$(build_naive_link sekai password example.com 443)" \
+    "$(build_naive_shadowrocket_link sekai password example.com 443)" >"${work}/links.in"
   rewrite_links_port "${work}/links.in" "${work}/links.port" 8443
   grep -q '@\[2001:db8::1\]:8443?' "${work}/links.port" || die "IPv6 链接端口重写失败。"
-  grep -q 'https://sekai:password@example.com:8443$' "${work}/links.port" || die "Naive 链接端口重写失败。"
+  grep -q '^naive+https://sekai:password@example.com:8443?' "${work}/links.port" || die "Naive 链接端口重写失败。"
+  [[ "$(grep '^http2://' "${work}/links.port")" == "$(build_naive_shadowrocket_link sekai password example.com 8443)" ]] \
+    || die "Naive 小火箭链接端口重写失败。"
   rewrite_links_sni "${work}/links.port" "${work}/links.sni" "www.apple.com"
   grep -q 'sni=www.apple.com' "${work}/links.sni" || die "链接 SNI 重写失败。"
   assert_test "用户名校验" valid_username friend_01

@@ -288,6 +288,43 @@ xray() {
 if xray_api_add_user alice "$friend_uuid"; then exit 9; fi
 ''')
 
+    def test_naive_share_links_v2rayn_shadowrocket_client_json_and_port_rewrite(self):
+        self.shell(r'''
+set_service_context naive
+PRIMARY_LINK="$(build_naive_link sekai mypass123 example.com 443)"
+SECONDARY_LINK="$(build_naive_shadowrocket_link sekai mypass123 example.com 443)"
+[[ "$PRIMARY_LINK" == "naive+https://sekai:mypass123@example.com:443?security=tls&sni=example.com&padding=true#Sekai-Naive" ]]
+[[ "$SECONDARY_LINK" == http2://*"?peer=example.com&padding=1#Sekai-Naive" ]]
+
+# Verify Shadowrocket Base64 payload decodes to user:pass@host:port
+sr_b64="${SECONDARY_LINK#http2://}"
+sr_b64="${sr_b64%%\?*}"
+sr_decoded="$(printf '%s' "$sr_b64" | tr '_-' '/+' | base64 -d)"
+[[ "$sr_decoded" == "sekai:mypass123@example.com:443" ]]
+
+# Official CLI naive-client.json keeps plain https:// without query/fragment
+save_naive_client_config
+jq -e '.proxy == "https://sekai:mypass123@example.com:443"' "$NAIVE_CLIENT_CONFIG" >/dev/null
+save_links
+save_state "$PROFILE_NAIVE" 443 "" example.com sekai
+
+# show_links naive displays both v2rayN and Shadowrocket labels
+show_links naive >"$2/naive-links.out"
+grep -q 'v2rayN' "$2/naive-links.out"
+grep -q 'Shadowrocket' "$2/naive-links.out"
+grep -qF "$PRIMARY_LINK" "$2/naive-links.out"
+grep -qF "$SECONDARY_LINK" "$2/naive-links.out"
+
+# Port rewrite updates both naive+https:// and Base64-encoded http2://, and naive-client.json remains valid
+rewrite_links_port "$SEKAI_LINKS" "$2/rewritten.txt" 8443
+grep -qx 'naive+https://sekai:mypass123@example.com:8443?security=tls&sni=example.com&padding=true#Sekai-Naive' "$2/rewritten.txt"
+expected_sr_8443="$(build_naive_shadowrocket_link sekai mypass123 example.com 8443)"
+grep -qxF "$expected_sr_8443" "$2/rewritten.txt"
+PRIMARY_LINK="$(head -n 1 "$2/rewritten.txt")"
+save_naive_client_config
+jq -e '.proxy == "https://sekai:mypass123@example.com:8443"' "$NAIVE_CLIENT_CONFIG" >/dev/null
+''')
+
 
 if __name__ == "__main__":
     unittest.main()
